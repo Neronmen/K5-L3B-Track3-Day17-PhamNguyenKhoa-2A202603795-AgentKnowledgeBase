@@ -84,8 +84,20 @@ def _context(evidence: dict[str, dict]) -> str:
 def judge(question: str, evidence: dict[str, dict], history: list[dict]) -> dict:
     """Ask the fast model for a sufficiency verdict + next action. Always returns a dict with
     keys sufficient (bool), missing (str), action (str), arg (str)."""
-    # Part 3 — TODO: build the prompt (question, evidence, previous actions), call llm.chat with
-    raise NotImplementedError("TODO(Part 3): build the prompt (question, evidence, previous actions), call llm.chat with")
+    past = "\n".join(f"- {h['action']}({h['arg']})" for h in history) or "(none)"
+    slugs = ", ".join(dict.fromkeys(it["slug"] for it in evidence.values())) or "(none)"
+    prompt = (f"Question: {question}\n\nEvidence:\n{_context(evidence) or '(none)'}\n\n"
+              f"Pages already in the evidence: {slugs}\n"
+              f"Previous actions (do not repeat):\n{past}\n\nJSON verdict:")
+    raw = llm.parse_json(llm.chat(prompt, system=JUDGE_SYSTEM, tier="fast", max_tokens=300), default={})
+    if not isinstance(raw, dict):
+        raw = {}
+    sufficient = raw.get("sufficient") is True
+    action = raw.get("action")
+    if sufficient or action not in list(TOOLS):     # unknown or unparsable action: answer with what we have
+        action = "answer"
+    return {"sufficient": sufficient, "missing": str(raw.get("missing") or ""),
+            "action": action, "arg": str(raw.get("arg") or "").strip()}
 
 
 def answer(question: str, max_steps: int = 4) -> dict:
@@ -98,8 +110,27 @@ def answer(question: str, max_steps: int = 4) -> dict:
     3. generate(question, context). Record whether the last verdict was sufficient: that is the
        signal for *selective generation* (you may abstain when it is False).
     """
-    # Part 3 — TODO: implement the loop described above
-    raise NotImplementedError("TODO(Part 3): implement the loop described above")
+    evidence = {it["id"]: it for it in tool_search(question)}
+    trace: list[dict] = []
+    for _ in range(max_steps):                              # stop 1: step budget used up
+        verdict = judge(question, evidence, trace)
+        verdict["added"] = []
+        trace.append(verdict)
+        if verdict["action"] == "answer" or not verdict["arg"]:
+            break                                           # stop 2: the judge is done
+        new = [it for it in TOOLS[verdict["action"]](verdict["arg"]) if it["id"] not in evidence]
+        if not new:
+            break                                           # stop 3: stuck, nothing new
+        evidence.update({it["id"]: it for it in new})
+        verdict["added"] = [it["id"] for it in new]
+
+    context = _context(evidence)
+    # Only pages whose text survived truncation count; a bare list of links is not page content.
+    pages = [it["slug"] for it in evidence.values()
+             if not it["id"].endswith("#links") and it["text"][-60:] in context]
+    return {"answer": generate(question, context), "pages": list(dict.fromkeys(pages)),
+            "steps": len(trace), "sufficient": bool(trace and trace[-1]["sufficient"]),
+            "trace": trace, "context_tokens": llm.approx_tokens(context)}
 
 
 if __name__ == "__main__":
